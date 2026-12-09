@@ -7,14 +7,15 @@ usage: tools/publish-issues [--dry-run] DIR [--milestone TITLE] [--project NUMBE
 One file per issue, <slug>.md. The header lines come first, then an empty line, then the body:
     Title: A file of one word prints one line
     Type: Task                      optional: Bug, Feature or Task
-    Labels: critical, pull-ahead    optional: needs-owner, blocked, critical, pull-ahead, correctness
+    Labels: critical, pull-ahead    optional: needs-owner, blocked, critical, pull-ahead, correctness, later
     Milestone: v0.2                 optional; the default is --milestone
     Lane: storage                   optional: a lane of ROADMAP.md; several for a change that must land in one PR
     Locks: format                   optional
     Depends on: other-slug, #12     optional: a slug of this folder, the number of an issue that exists,
                                     or "*": every other file of the same milestone (the close issue)
 Checked before any call: the header values, a body of at most 400 words with 3 to 6 boxes (1 to 6 for a
-needs-owner, "Hardening ...", "Close ..." or "Study: ..." issue), no cycle, no closed issue with the same title,
+needs-owner, "Hardening ...", "Close ..." or "Study: ..." issue; a later issue: no box, at most 60 words, no
+milestone but its own Milestone line, no dependency), no cycle, no closed issue with the same title,
 open issues plus new issues inside open_issues of tools/profile, and at stakes high the label critical on every
 issue of a lane whose "Critical" cell in ROADMAP.md says yes.
 Order: needs-owner issues first, "*" issues last, each issue after its dependencies. The milestone of
@@ -33,7 +34,7 @@ Tested: --self-test, with a fake gh. Not tested: the calls against GitHub.
 import argparse, datetime, json, os, pathlib, re, subprocess, sys, tempfile
 
 HEADER = ("Title", "Type", "Labels", "Milestone", "Lane", "Locks", "Depends on")
-TYPES, LABELS = ("Bug", "Feature", "Task"), ("needs-owner", "blocked", "critical", "pull-ahead", "correctness")
+TYPES, LABELS = ("Bug", "Feature", "Task"), ("needs-owner", "blocked", "critical", "pull-ahead", "correctness", "later")
 
 def split(text):
     return [v.strip() for v in (text or "").split(",") if v.strip()]
@@ -66,7 +67,11 @@ def check(issues, lanes, critical=()):
         bad += ["lane %r is critical (stakes high): add the label critical" % l for l in split(head.get("Lane"))
                 if l in critical and "critical" not in split(head.get("Labels"))]
         light = "needs-owner" in split(head.get("Labels")) or head["Title"].startswith(("Hardening ", "Close ", "Study:"))
-        bad += ["%d boxes; this issue has %d to 6" % (boxes, 1 if light else 3)] * (not (1 if light else 3) <= boxes <= 6)
+        if "later" in split(head.get("Labels")):  # one sentence and its source: no box, no plan
+            bad += ["a later issue has no box"] * (boxes > 0) + ["%d words; a later issue has at most 60" % words] * (words > 60)
+            bad += ["a later issue has no Depends on line"] * bool(i.get("deps"))
+        else:
+            bad += ["%d boxes; this issue has %d to 6" % (boxes, 1 if light else 3)] * (not (1 if light else 3) <= boxes <= 6)
         lines += ["%s: %s" % (i["slug"], b) for b in bad]
     if lines:
         sys.exit("tools/publish-issues: fix the files first\n  " + "\n  ".join(lines))
@@ -75,10 +80,13 @@ def order(issues, default):
     """The issues, each after the issues it depends on. Exit on an unknown slug or a cycle."""
     by, out, seen = {i["slug"]: i for i in issues}, [], {}
     milestone = lambda i: i["head"].get("Milestone") or default
+    for i in issues:  # a later issue has no milestone but its own, and no dependency
+        i["later"] = "later" in split(i["head"].get("Labels"))
     for i in issues:  # "*": every other file of the same milestone
         if "*" in i["deps"]:
             i["star"] = True
-            i["deps"] = [d for d in i["deps"] if d != "*"] + [o["slug"] for o in issues if o is not i and milestone(o) == milestone(i) and "*" not in o["deps"]]
+            i["deps"] = [d for d in i["deps"] if d != "*"] + [o["slug"] for o in issues if o is not i and not o["later"]
+                                                               and milestone(o) == milestone(i) and "*" not in o["deps"]]
     def visit(slug, via):
         if seen.get(slug) == "open":
             sys.exit("tools/publish-issues: dependency cycle: %s" % " -> ".join(via + [slug]))
@@ -129,7 +137,7 @@ def publish(issues, opt, gh):
         used.append("%d open issues + %d new = %d; open_issues of tools/profile is %d" % (len(known), new, len(known) + new, opt.cap))
     if used:
         sys.exit("tools/publish-issues: nothing was published\n  " + "\n  ".join(used))
-    wanted = [opt.milestone] * bool(opt.milestone) + [i["head"]["Milestone"] for i in issues if i["head"].get("Milestone")]
+    wanted = [opt.milestone] * (bool(opt.milestone) and any(not i.get("later") and not i["head"].get("Milestone") for i in issues)) + [i["head"]["Milestone"] for i in issues if i["head"].get("Milestone")]
     for milestone in dict.fromkeys(m for m in wanted if m not in milestones):
         due = (opt.due or {}).get(milestone) or (datetime.date.today() + datetime.timedelta(days=opt.wave_days or 14)).isoformat()
         print("milestone %s: %s, due %s" % (milestone, "to create" if opt.dry_run else "created", due))
@@ -137,7 +145,7 @@ def publish(issues, opt, gh):
     number = {}
     for count, issue in enumerate(issues, 1):
         head, slug = issue["head"], issue["slug"]
-        milestone, url = head.get("Milestone") or opt.milestone, None
+        milestone, url = head.get("Milestone") or (None if issue.get("later") else opt.milestone), None
         if head["Title"] in known:
             number[slug] = known[head["Title"]]
             print("skip  #%d  %s  (an open issue has this title)  <- %s" % (number[slug], head["Title"], slug))
@@ -182,7 +190,8 @@ def self_test():
              "a-format": "Title: Format\nType: Feature\nLabels: critical, pull-ahead\nMilestone: v0.2\nLocks: format\n\n**Goal.** Write." + boxes,
              "old": "Title: Old one\nLane: io\n\nBody." + boxes,
              "c-board": "Title: Flash the board\nLabels: needs-owner\n\nDo." + box,
-             "close": "Title: Close v0.1\nLabels: needs-owner\nLocks: plan\nDepends on: *\n\nClose." + box}
+             "close": "Title: Close v0.1\nLabels: needs-owner\nLocks: plan\nDepends on: *\n\nClose." + box,
+             "idea": "Title: An idea\nLabels: later\n\nFrom a sweep, 2026-12-09.\n"}
     with tempfile.TemporaryDirectory() as tmp:
         for slug, text in files.items():
             pathlib.Path(tmp, slug + ".md").write_text(text, encoding="utf-8")
@@ -191,9 +200,11 @@ def self_test():
         issues = order(issues, "v0.1")
         opt = argparse.Namespace(repo="o/r", owner=None, milestone="v0.1", project=3, dry_run=False, cap=6, due={"v0.1": "2026-01-09"}, wave_days=14)
         number = publish(issues, opt, fake_gh)
-        assert [i["slug"] for i in issues] == ["c-board", "a-format", "old", "b-reader", "close"], [i["slug"] for i in issues]
-        assert number == {"c-board": 21, "a-format": 22, "old": 7, "b-reader": 23, "close": 24}, number
-        assert made[1] == "Locks: format\n\n**Goal.** Write." + boxes and made[3] == "Locks: plan\nDepends on: #23, #21, #7\n\nClose." + box, made
+        assert [i["slug"] for i in issues] == ["c-board", "a-format", "old", "b-reader", "idea", "close"], [i["slug"] for i in issues]
+        assert number == {"c-board": 21, "a-format": 22, "old": 7, "b-reader": 23, "idea": 24, "close": 25}, number
+        assert made[1] == "Locks: format\n\n**Goal.** Write." + boxes and made[4] == "Locks: plan\nDepends on: #23, #21, #7\n\nClose." + box, made
+        idea = next(c for c in calls if c[:2] == ("issue", "create") and "An idea" in c)
+        assert "--milestone" not in idea and idea[-2:] == ("--label", "later"), idea  # a later issue: no milestone
         assert made[2] == "Lane: io\nDepends on: #22, #7, #3\n\n**Goal.** Read. See #22 and #3, not docs/spec.md#a-format." + boxes, made[2]
         created = [c[3:] for c in calls if c[0] == "api" and len(c) == 6]
         later = (datetime.date.today() + datetime.timedelta(days=14)).isoformat()
@@ -202,7 +213,7 @@ def self_test():
         assert create[8:] == ("--milestone", "v0.2", "--type", "Feature", "--label", "critical", "--label", "pull-ahead"), create
         edits = [c[6] for c in calls if c[:2] == ("project", "item-edit")]
         assert edits == ["https://github.com/o/r/issues/7", "https://github.com/o/r/issues/23"], edits  # the skipped issue too
-        for change, want in ((lambda: setattr(opt, "cap", 4), "1 open issues + 4 new = 5"), (lambda: files.update(close=files["close"].replace("v0.1", "v0.0")), "closed #5")):
+        for change, want in ((lambda: setattr(opt, "cap", 4), "1 open issues + 5 new = 6"), (lambda: files.update(close=files["close"].replace("v0.1", "v0.0")), "closed #5")):
             change()
             pathlib.Path(tmp, "close.md").write_text(files["close"], encoding="utf-8")
             try:
@@ -213,12 +224,12 @@ def self_test():
             opt.cap = 6
         try:
             check([{"slug": "x", "head": {"Title": "X", "Type": "Epic", "Labels": "big", "Lane": "moon"}, "body": "no box"},
-                   {"slug": "y", "head": {"Title": "Y"}, "body": box}, {"slug": "z", "head": {"Title": "Hardening v0.1: io", "Lane": "io"}, "body": box}],
+                   {"slug": "y", "head": {"Title": "Y"}, "body": box}, {"slug": "w", "head": {"Title": "W", "Labels": "later"}, "body": box}, {"slug": "z", "head": {"Title": "Hardening v0.1: io", "Lane": "io"}, "body": box}],
                   ["io"], lanes_of("## Lanes\n| Lane | Paths | Owns | Critical |\n|---|---|---|---|\n| io | x | none | yes |\n| ui | y | none | no |\n", True))
             raise AssertionError("no refusal")
         except SystemExit as error:
-            assert all(w in str(error) for w in ("Epic", "big", "moon", "0 boxes; this issue has 3 to 6", "y: 1 boxes", "z: lane 'io' is critical")), error
-    print("self-test ok (fake gh: 4 issues created, 1 skipped, 2 milestones created in order, 3 refusals)")
+            assert all(w in str(error) for w in ("Epic", "big", "moon", "0 boxes; this issue has 3 to 6", "y: 1 boxes", "z: lane 'io' is critical", "w: a later issue has no box")), error
+    print("self-test ok (fake gh: 5 issues created, a later one with no milestone, 1 skipped, 2 milestones created in order, 3 refusals)")
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])

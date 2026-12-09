@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""A stub of gh for tests/e2e/run: the state is a JSON file ($GH_STUB_STATE); git runs against the local bare origin.
+It answers only the calls the kit makes, the way GitHub does for what the kit reads. Not part of the kit."""
+import datetime, json, os, re, subprocess, sys, tempfile
+
+a = sys.argv[1:]
+path = os.environ["GH_STUB_STATE"]
+S = json.load(open(path)) if os.path.exists(path) else {"n": 0, "issues": [], "milestones": [], "prs": [], "runs": [], "statuses": {}}
+now = lambda: datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+me = {"login": os.environ.get("GH_STUB_LOGIN", "walker")}  # the author of what this call creates
+
+
+def save():
+    json.dump(S, open(path, "w"), indent=1)
+
+
+def opt(name, default=None, many=False):
+    vals = [a[i + 1] for i, x in enumerate(a[:-1]) if x == name]
+    return vals if many else (vals[0] if vals else default)
+
+
+def git(*c):
+    return subprocess.run(("git",) + c, capture_output=True, text=True, check=True).stdout.strip()
+
+
+def out(rows):
+    fields = (opt("--json") or "").split(",")
+    rows = [{f: r.get(f) for f in fields} for r in rows] if fields != [""] else rows
+    jq = opt("--jq")
+    if jq == "length":
+        print(len(rows))
+    elif jq in (".[0].number", ".[0].number // empty"):
+        print(rows[0]["number"] if rows else "")
+    elif jq:
+        sys.exit("stub gh: --jq %s is not handled" % jq)
+    else:
+        print(json.dumps(rows))
+
+
+def body():
+    return open(opt("--body-file")).read() if opt("--body-file") else opt("--body", "")
+
+
+issue = lambda n: next(i for i in S["issues"] if i["number"] == int(n))
+pr = lambda n: next(p for p in S["prs"] if p["number"] == int(n))
+rollup = lambda p: [{"__typename": "StatusContext", "context": "gate/full", "state": S["statuses"][p["headRefOid"]].upper()}] if p["headRefOid"] in S["statuses"] else []
+
+
+def changes(p):
+    """What GitHub shows for a PR: its files and commits against dev."""
+    base = git("merge-base", "origin/dev", p["headRefOid"])
+    files = [{"path": f} for f in git("diff", "--name-only", base, p["headRefOid"]).split()]
+    stamps = git("log", "--format=%ct", "%s..%s" % (base, p["headRefOid"])).split()
+    utc = lambda s: datetime.datetime.fromtimestamp(int(s), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return files, [{"committedDate": utc(s)} for s in stamps]
+
+
+if a[:2] == ["issue", "list"]:
+    state, rows = opt("--state", "open"), S["issues"]
+    rows = [i for i in rows if state == "all" or i["state"].lower() == state]
+    if opt("--label"):
+        rows = [i for i in rows if any(l["name"] == opt("--label") for l in i["labels"])]
+    s = opt("--search") or ""
+    for pattern, test in ((r'milestone:"([^"]*)"', lambda i, v: (i["milestone"] or {}).get("title") == v),
+                          (r'in:title "([^"]*)"', lambda i, v: v in i["title"]), (r"type:(\w+)", lambda i, v: i.get("type") == v)):
+        m = re.search(pattern, s)
+        if m:
+            rows = [i for i in rows if test(i, m.group(1))]
+    out(rows)
+elif a[:2] == ["issue", "create"]:
+    S["n"] += 1
+    m = opt("--milestone")
+    S["issues"].append({"number": S["n"], "title": opt("--title"), "body": body(), "labels": [{"name": l} for l in opt("--label", many=True)],
+                        "milestone": {"title": m} if m else None, "assignees": [], "updatedAt": now(), "createdAt": now(),
+                        "state": "OPEN", "type": opt("--type"), "comments": [], "closedAt": None, "author": me})
+    save()
+    print("https://github.com/stub/tally/issues/%d" % S["n"])
+elif a[:2] == ["issue", "edit"]:
+    i = issue(a[2])
+    if opt("--add-assignee"):
+        i["assignees"] = [{"login": "worker"}]
+    if opt("--remove-assignee"):
+        i["assignees"] = []
+    i["labels"] += [{"name": l} for l in opt("--add-label", many=True)]
+    i["updatedAt"] = now()
+    save()
+elif a[:2] == ["issue", "close"]:
+    issue(a[2]).update(state="CLOSED", closedAt=now())
+    save()
+elif a[:2] in (["issue", "comment"], ["pr", "comment"]):
+    (issue if a[0] == "issue" else pr)(a[2])["comments"].append({"body": body(), "createdAt": now(), "author": me})
+    save()
+elif a[:2] == ["issue", "view"]:
+    i = issue(a[2])
+    print(json.dumps({"comments": i["comments"]}) if opt("--json") == "comments" else "%s\n\n%s" % (i["title"], i["body"]))
+elif a[:2] == ["api", "user"]:
+    print(me["login"])
+elif a[0] == "api" and "milestones" in a[1]:
+    if "-f" in a:
+        f = dict(x.split("=", 1) for x in opt("-f", many=True))
+        S["milestones"].append({"number": len(S["milestones"]) + 1, "title": f["title"], "state": "open", "due_on": f.get("due_on"), "created_at": now()})
+        save()
+    else:
+        rows = [m for m in S["milestones"] if "state=all" in a[1] or m["state"] == "open"]
+        for m in rows:
+            mine = [i for i in S["issues"] if (i["milestone"] or {}).get("title") == m["title"]]
+            m.update(open_issues=sum(i["state"] == "OPEN" for i in mine), closed_issues=sum(i["state"] != "OPEN" for i in mine))
+        print(json.dumps(rows))
+elif a[0] == "api" and "/statuses/" in a[1]:
+    S["statuses"][a[1].rsplit("/", 1)[1]] = dict(f.split("=", 1) for f in opt("-f", many=True))["state"]
+    save()
+elif a[0] == "api" and a[1].endswith("/commits/dev"):
+    print(git("ls-remote", "origin", "refs/heads/dev").split()[0])
+elif a[0] == "api" and "/compare/main...dev" in a[1]:
+    git("fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*")
+    main = git("ls-remote", "origin", "refs/heads/main").split()
+    if not main:
+        sys.exit("stub gh: 404 no main")
+    if "commits[0]" in (opt("--jq") or ""):  # the commit date of the oldest commit of dev that main lacks
+        print((git("log", "--reverse", "--format=%cI", "origin/main..origin/dev").splitlines() or [""])[0])
+    else:
+        print("%s %s" % (main[0], git("rev-list", "--count", "origin/main..origin/dev")))
+elif a[:2] == ["pr", "create"]:
+    S["n"] += 1
+    text, head = body(), git("rev-parse", "HEAD")
+    git("-c", "core.hooksPath=/dev/null", "push", "-q", "origin", "HEAD:refs/pull/%d/head" % S["n"])
+    S["prs"].append({"number": S["n"], "title": opt("--title"), "isDraft": "--draft" in a, "headRefOid": head, "headRefName": git("branch", "--show-current"),
+                     "createdAt": now(), "state": "OPEN", "comments": [], "body": text, "mergedAt": None, "author": me,
+                     "isCrossRepository": bool(os.environ.get("GH_STUB_FORK")),
+                     "closingIssuesReferences": [{"number": int(n)} for n in re.findall(r"(?i)closes #(\d+)", text)]})
+    save()
+    print("https://github.com/stub/tally/pull/%d" % S["n"])
+elif a[:2] == ["pr", "list"]:
+    origin = git("remote", "get-url", "origin")
+    git("fetch", "-q", "origin", "dev")
+    for p in S["prs"]:  # what GitHub does on a push to the head branch of an open PR
+        ref = git("ls-remote", origin, "refs/heads/" + p["headRefName"]).split()
+        if p["state"] == "OPEN" and ref and ref[0] != p["headRefOid"]:
+            p["headRefOid"] = ref[0]
+            git("--git-dir", origin, "update-ref", "refs/pull/%d/head" % p["number"], ref[0])
+            git("fetch", "-q", "origin", ref[0])
+    save()
+    rows = [p for p in S["prs"] if p["state"].lower() == opt("--state", "open")]
+    m = re.search(r"merged:>=(\S+)", opt("--search") or "")
+    rows = [p for p in rows if not m or (p["mergedAt"] or "") >= m.group(1)]
+    if opt("--state", "open") == "open":
+        rows = [dict(p, statusCheckRollup=rollup(p), files=changes(p)[0], commits=changes(p)[1]) for p in rows]
+    out(rows)
+elif a[:2] == ["pr", "diff"]:
+    print("\n".join(f["path"] for f in changes(pr(a[2]))[0]))
+elif a[:2] == ["pr", "ready"]:
+    pr(a[2])["isDraft"] = False
+    save()
+elif a[:2] == ["pr", "merge"]:
+    p = pr(a[2])
+    assert not p["isDraft"], "stub gh: a draft cannot merge"
+    assert p["headRefOid"] == opt("--match-head-commit") and S["statuses"].get(p["headRefOid"]) == "success", "stub gh: the ruleset needs gate/full success on the head"
+    m = tempfile.mkdtemp()
+    for c in (["fetch", "-q", "origin", "dev"], ["worktree", "add", "-q", "--detach", m, "origin/dev"], ["-C", m, "merge", "-q", "--squash", p["headRefOid"]],
+              ["-C", m, "commit", "-qm", "%s (#%d)" % (p["title"], p["number"])], ["-C", m, "-c", "core.hooksPath=/dev/null", "push", "-q", "origin", "HEAD:dev"],
+              ["worktree", "remove", "--force", m]):
+        git(*c)
+    p.update(state="MERGED", mergedAt=now())
+    for c in p["closingIssuesReferences"]:
+        issue(c["number"]).update(state="CLOSED", closedAt=now())
+    save()
+elif a[:2] == ["run", "list"]:
+    out([r for r in reversed(S["runs"]) if not opt("--status") or r["conclusion"] == opt("--status")])
+else:
+    sys.exit("stub gh: not handled: " + " ".join(a))

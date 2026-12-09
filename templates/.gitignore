@@ -1,0 +1,4 @@
+# Worktrees of subagents (Claude Code)
+.claude/worktrees/
+# Local settings
+.claude/settings.local.json

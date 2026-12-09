@@ -1,0 +1,6 @@
+#!/bin/sh
+t=$(mktemp); printf 'a b a\n' > "$t"
+[ "$(bin/tally "$t")" = "2 a
+1 c" ] || { echo "FAIL counts"; exit 1; }
+bin/tally /nonexistent 2>/dev/null && { echo "FAIL missing file"; exit 1; }
+echo "unit ok"

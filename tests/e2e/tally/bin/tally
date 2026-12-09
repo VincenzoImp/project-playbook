@@ -1,0 +1,3 @@
+#!/bin/sh
+[ -r "${1:-}" ] || { echo "tally: cannot read ${1:-no file}" >&2; exit 1; }
+tr -s '[:space:]' '\n' < "$1"

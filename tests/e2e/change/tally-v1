@@ -1,0 +1,4 @@
+#!/bin/sh
+# tally FILE: print "count word" lines, most frequent first.
+[ -r "${1:-}" ] || { echo "tally: cannot read ${1:-no file}" >&2; exit 1; }
+tr -s '[:space:]' '\n' < "$1" | awk 'NF { n[$0]++ } END { for (w in n) print n[w], w }' | sort -k1,1nr -k2,2

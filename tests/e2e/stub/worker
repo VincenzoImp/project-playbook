@@ -1,0 +1,14 @@
+#!/bin/sh
+# Stand-in for an implementer subagent in tests/e2e/run: "worker -w issue-N Issue N". It does issue N in its
+# own worktree as the implementer would (the change is fixed in change/issue-N.sh), opens the PR and answers as
+# claude -p --output-format json does.
+set -eu
+n=${2#issue-}
+wt=.claude/worktrees/issue-$n
+git worktree add -q "$wt" -b "$n-work" origin/dev
+cd "$wt"
+sh "$E2E/change/issue-$n.sh"
+git add -A && git commit -qm "Issue $n" && git push -q -u origin HEAD
+printf 'Closes #%s\n\n## Acceptance\n- [x] `tools/gate fast` passes: exit 0\n' "$n" > "$TMPDIR/pr-$n.md"
+url=$(gh pr create --title "$(gh issue view "$n" | head -1)" --body-file "$TMPDIR/pr-$n.md")
+echo "{\"result\": \"Opened $url\", \"total_cost_usd\": 1.10, \"num_turns\": 30, \"is_error\": false}"

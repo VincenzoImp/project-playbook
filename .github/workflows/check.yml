@@ -1,0 +1,30 @@
+# The checks of the playbook itself: the self-test of each tool, the end-to-end run of the kit, the size caps.
+name: check
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Self-tests
+        working-directory: templates
+        run: |
+          for t in profile next status merge-train promote publish-issues tick signs longrun; do tools/$t --self-test; done
+          .claude/hooks/protect-tests.py --self-test
+          for s in tools/gate tools/hooks/pre-push tests/acceptance/run; do sh -n "$s"; done
+      - name: End to end
+        run: tests/e2e/run
+      - name: Size caps
+        run: tests/caps.sh

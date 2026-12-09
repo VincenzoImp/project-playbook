@@ -1,0 +1,196 @@
+#!/bin/sh
+# End-to-end run of the kit with no network. A scratch project (the example product tally) is made from templates/;
+# a local bare repository stands in for GitHub, stub/gh for the gh CLI, stub/ci for hosted CI, stub/coordinator and
+# stub/worker for Claude Code sessions. It walks the setup, the first wave, two workers, a PR diff that holds a lane,
+# the trust filter (a fork PR, a stranger's review), the merge train with a critical PR, a must-fix, a red gate and a
+# protected path, a red hosted run that stops no merge, fixes first, a later issue, an open box that names a closed
+# issue, the promotion of main, the supervised loop, and the close pass. Each step checks its result; the first failure
+# stops the run.
+#   tests/e2e/run            KEEP=1 tests/e2e/run keeps the scratch directory
+set -eu
+PB=$(cd "$(dirname "$0")/../.." && pwd)
+E2E=$PB/tests/e2e
+W=$(mktemp -d)
+if [ "${KEEP:-}" ]; then echo "scratch: $W"; else trap 'rm -rf "$W"' EXIT; fi
+export E2E TMPDIR="$W" GH_STUB_STATE="$W/state.json" PATH="$E2E/stub:$PATH" TICK_NO_TMUX=1
+export GIT_AUTHOR_NAME=walker GIT_AUTHOR_EMAIL=walker@example.com GIT_COMMITTER_NAME=walker GIT_COMMITTER_EMAIL=walker@example.com
+step() { printf '\n## %s\n' "$1"; }
+ok() { echo "ok   $1"; }
+is() { [ "$2" = "$3" ] || { echo "FAIL $1: \"$2\", not \"$3\""; exit 1; }; ok "$1"; }
+has() { grep -q -- "$2" "$3" || { echo "FAIL $1: no \"$2\" in $3:"; cat "$3"; exit 1; }; ok "$1"; }
+later() { python3 -c 'import datetime; print((datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ"))'; }
+wait_for() {  # wait_for "description" "shell test": up to 30 s
+  python3 - "$2" <<'PY' || { echo "FAIL $1"; exit 1; }
+import subprocess, sys, time
+for _ in range(300):
+    if subprocess.run(sys.argv[1], shell=True).returncode == 0:
+        sys.exit(0)
+    time.sleep(0.1)
+sys.exit(1)
+PY
+  ok "$1"
+}
+steps() { tools/merge-train --steps | python3 -c 'import json, sys; print(" ".join("#%d:%s" % (r["number"], r["step"]) for r in json.load(sys.stdin)))'; }
+
+step "setup: the templates, the example product, the placeholders"
+git init -q --bare -b dev "$W/origin.git"
+mkdir "$W/tally" && cd "$W/tally" && git init -q -b dev
+cp -R "$PB/templates/." . && cp -R "$E2E/tally/." .
+git config core.hooksPath tools/hooks && git remote add origin "$W/origin.git"
+python3 "$E2E/fill.py" && rm docs/ARCHITECTURE.md && printf 'tally.tar.gz\n' >> .gitignore
+grep -nE '<[A-Za-z0-9][^>]*>' AGENTS.md ROADMAP.md docs/*.md tools/gate tools/project.json .github/workflows/ci.yml .claude/settings.json > "$W/grep" || true
+[ ! -s "$W/grep" ] || { cat "$W/grep"; echo "FAIL the placeholder grep of setup step 3"; exit 1; }
+ok "the placeholder grep of setup step 3 prints nothing"
+for s in tools/gate tools/hooks/pre-push tests/acceptance/run; do sh -n "$s"; done && ok "sh -n on the shell scripts"
+for t in profile next status merge-train promote publish-issues tick signs longrun; do
+  tools/$t --self-test > "$W/st.$t" 2>&1 || { cat "$W/st.$t"; echo "FAIL tools/$t --self-test"; exit 1; }
+  ok "tools/$t: $(tail -n 1 "$W/st.$t")"
+done
+.claude/hooks/protect-tests.py --self-test > "$W/st.hook" && ok "hook: $(cat "$W/st.hook")"
+
+step "profile: values, the check, host_slots measured and committed"
+tools/profile > "$W/profile" && has "the profile names the values" "scale small, budget mid, stakes normal" "$W/profile"
+tools/profile --check --offline > "$W/check" && has "front matter and caps pass" "ok   .claude/agents/reviewer.md             opus/high" "$W/check"
+has "a warning for two lanes on one host slot" "warn host_slots is 1 with 2 lanes" "$W/check"
+tools/gate fast && git add -A && git commit -qm "Skeleton of tally" && ok "fast gate and the first commit"
+tools/profile --measure-host > "$W/measure" && has "two full gates at once fit" "host_slots 2 written" "$W/measure"
+tools/profile > /dev/null 2> "$W/refused" && { echo "FAIL a working copy that differs from HEAD was read"; exit 1; }
+has "an uncommitted project.json is refused" "differs from HEAD" "$W/refused"
+git commit -qam "host_slots measured" && tools/profile --check --offline > "$W/check"
+grep -q '^warn' "$W/check" && { cat "$W/check"; echo "FAIL a warning after the commit"; exit 1; }
+ok "no warning after the commit"
+
+step "gates, push, main"
+tools/gate full --no-status | tail -n 1
+git push -q -u origin dev && ok "a push to dev passes the pre-push hook"
+git push -q origin dev:main 2> "$W/main" && { echo "FAIL a push to main by hand"; exit 1; }
+has "the pre-push hook refuses a push to main by hand" "only tools/promote moves main" "$W/main"
+
+step "first wave: dry run, then publish"
+mkdir -p plan/wave && cp "$E2E"/wave/*.md plan/wave/
+{ printf 'Title: Close v0.0\nLabels: needs-owner\nLocks: plan\nDepends on: *\n\n'
+  sed -n '/^\*\*Goal/,$p' .github/ISSUE_TEMPLATE/close.md | sed 's/<milestone>/v0.0/; s/<this issue>/this issue/; s/<previous tag>/the first commit/'; } > plan/wave/close.md
+tools/publish-issues --dry-run plan/wave --milestone v0.0 | tee "$W/dry"
+has "the milestone gets the due date of ROADMAP.md" "milestone v0.0: to create, due 2099-12-12" "$W/dry"
+tools/publish-issues plan/wave --milestone v0.0 > "$W/published" && rm -r plan
+has "issues are published in dependency order" "new   #3  tally with no file prints its usage" "$W/published"
+tools/profile --check > "$W/check" && has "the open-issue cap counts GitHub" "ok   open issues                            7 / 30" "$W/check"
+
+step "main: before and after the first green hosted run"
+tools/promote | tee "$W/promote"; ci success; tools/promote | tee -a "$W/promote"
+has "the first green run creates main" "promote: main none ->" "$W/promote"
+
+step "two workers: #5 in lane pack, #2 critical in lane core"
+gh issue edit 5 --add-assignee @me && git worktree add -q ../wt-5 -b 5-version origin/dev
+(cd ../wt-5 && python3 -c '
+p = "pack/build.sh"; t = open(p).read()
+open(p, "w").write(t.replace("cp bin/tally \"$d/tally/bin/\"", "cp bin/tally \"$d/tally/bin/\"; git describe --always > \"$d/tally/VERSION\""))' \
+  && git commit -qam "The archive names its version" && git push -q -u origin HEAD \
+  && printf 'Closes #5\n\n## Acceptance\n- [x] the archive lists tally/VERSION: tar tzf\n' > "$W/pr5.md" \
+  && gh pr create --title "The archive names its version" --body-file "$W/pr5.md")
+gh issue close 1
+gh issue edit 2 --add-assignee @me && git worktree add -q ../wt-2 -b 2-count origin/dev
+(cd ../wt-2 && cp "$E2E/change/tally-v1" bin/tally && cp "$E2E/change/unit-wrong" tests/unit/run.sh && git commit -qam "A file's words are counted" \
+  && git push -q -u origin HEAD && printf 'Closes #2\n\n## Acceptance\n- [x] tests/acceptance/v0.0-count.sh exits 0\n' > "$W/pr2.md" \
+  && gh pr create --title "A file's words are counted" --body-file "$W/pr2.md")
+tools/status | tee "$W/status"
+has "the status shows the profile" "profile small/mid/normal  workers 2" "$W/status"
+has "the status shows the pace" "pace   v0.0: 1 of 7 closed" "$W/status"
+has "a critical PR waits for its review" "PR     #9    review" "$W/status"
+tools/next --locks > "$W/locks" && has "an open PR's diff holds its lane" "lane core: PR #9 diff" "$W/locks"
+
+step "trust: a fork PR and a stranger's review count for nothing"
+git worktree add -q ../wt-f -b fork-x origin/dev
+(cd ../wt-f && printf 'x\n' > fork.txt && git add fork.txt && git commit -qm "A fork's change" && git push -q -u origin HEAD \
+  && printf 'Refs #6\n' > "$W/prf.md" && GH_STUB_FORK=1 gh pr create --title "A fork's change" --body-file "$W/prf.md")
+printf 'Review: no must-fix\n' > "$W/praise.md" && GH_STUB_LOGIN=stranger gh pr comment 9 --body-file "$W/praise.md"
+is "the fork PR #10 is not seen; #9 still waits for its review" "$(steps)" "#8:train #9:review"
+
+step "merge train 1: #8 merges, #9 waits for its review"
+tools/merge-train | tee "$W/train"
+has "the train merges the ready PR" "merged: #8" "$W/train"
+
+step "a must-fix, a fixer push that does not fix the test, a red train, then the fix"
+printf 'Review: must-fix\n\n- tests/unit/run.sh expects "1 c" for the input "a b a".\n' > "$W/review.md" && gh pr comment 9 --body-file "$W/review.md"
+is "a must-fix with no later commit is step fix" "$(steps)" "#9:fix"
+(cd ../wt-2 && printf '# counts\n' >> tests/unit/run.sh && GIT_COMMITTER_DATE=$(later) git commit -qam "Name the test" && git push -q origin HEAD:2-count)
+is "a commit after the must-fix trains with no second review" "$(steps)" "#9:train"
+tools/merge-train | tee "$W/train"
+has "the train drops the PR whose gate is red" "dropped #9: gate red in the train" "$W/train"
+tools/merge-train --steps > "$W/steps" && has "the drop is round 2" '"round": 2' "$W/steps"
+(cd ../wt-2 && python3 -c '
+p = "tests/unit/run.sh"; t = open(p).read(); open(p, "w").write(t.replace("1 c\"", "1 b\""))' \
+  && GIT_COMMITTER_DATE=$(later) git commit -qam "Fix the expected line" && git push -q origin HEAD:2-count)
+tools/merge-train | tee "$W/train"
+has "the fixed PR merges" "merged: #9" "$W/train"
+echo "worktrees: $(git worktree list | wc -l | tr -d ' '); branches: $(git branch | tr -d ' *' | tr '\n' ' ')"
+
+step "stakes normal: a tool PR gets the reviewer; the settings wait for the owner"
+git worktree add -q ../wt-6 -b 6-ci origin/dev
+(cd ../wt-6 && printf '# The pack lane has no job of its own.\n' >> .github/workflows/ci.yml && git commit -qam "Note the pack lane in ci.yml" \
+  && git push -q -u origin HEAD && printf 'Closes #6\n\n## Acceptance\n- [x] ci.yml names the pack lane: grep\n' > "$W/pr6.md" \
+  && gh pr create --title "Hardening v0.0: pack" --body-file "$W/pr6.md")
+is "a PR on .github/ gets the reviewer" "$(steps)" "#11:review"
+printf 'Review: no must-fix\n' > "$W/ok.md" && gh pr comment 11 --body-file "$W/ok.md"
+git worktree add -q ../wt-s -b settings origin/dev
+(cd ../wt-s && sed 's/"effortLevel": "high"/"effortLevel": "xhigh"/' .claude/settings.json > s.json && mv s.json .claude/settings.json \
+  && git commit -qam "Raise the effort" && git push -q -u origin HEAD && printf 'Refs #6\n' > "$W/prs.md" \
+  && gh pr create --title "Raise the effort" --body-file "$W/prs.md")
+is "after its review #11 trains; the settings PR #12 waits for the owner" "$(steps)" "#11:train #12:owner"
+tools/merge-train | tee "$W/train" && has "the train merges the tool PR" "merged: #11" "$W/train"
+ci success
+
+step "a red hosted run stops no merge; fixes first; a later issue; an open box that names a closed issue"
+ci failure
+printf 'Red run at the head of dev.\n' > "$W/red.md" && GH_STUB_LOGIN=app/github-actions gh issue create --title "ci/platforms failed" --body-file "$W/red.md" > /dev/null
+GH_STUB_LOGIN=stranger gh issue create --title "ci/fake failed" --body-file "$W/red.md" > /dev/null
+printf 'Count the lines too. Source: a sweep.\n' > "$W/later.md" && gh issue create --label later --title "Count lines" --body-file "$W/later.md" > /dev/null
+tools/next > "$W/next"
+has "the reporter issue is RED" "RED     #13" "$W/next"
+has "a stranger's issue with the same kind of title is not" "LOOSE   #14   -     \[data from @stranger\] ci/fake failed" "$W/next"
+has "the later issue is counted, not in the wave" "later   1" "$W/next"
+has "a young defect does not stop starts" "fixes   1 open" "$W/next"
+python3 - "$GH_STUB_STATE" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1])); next(i for i in s["issues"] if i["number"] == 13)["createdAt"] = "2026-01-01T00:00:00Z"
+json.dump(s, open(sys.argv[1], "w"))
+PY
+tools/next > "$W/next" && has "a defect over a day old: fixes first" "fixes   first" "$W/next"
+has "fixes first: only the defect starts" "start   #13 (-)  <- fixes first" "$W/next"
+gh issue close 15
+git worktree add -q ../wt-b -b box origin/dev
+(cd ../wt-b && printf 'b\n' > pack/NOTE && git add pack/NOTE && git commit -qm "A note" && git push -q -u origin HEAD \
+  && printf 'Refs #6\n\n## Acceptance\n- [ ] the note is complete: moved to #15\n' > "$W/prb.md" && gh pr create --title "A note" --body-file "$W/prb.md")
+is "a box that names a closed issue is step fix; the red dev stops nothing" "$(steps)" "#12:owner #16:fix"
+gh issue close 13 && gh issue close 14
+
+step "the supervised loop: one coordinator turn starts #3, merges its PR, and stops the run"
+python3 - "$GH_STUB_STATE" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1]))
+for p in s["prs"]:
+    if p["number"] in (10, 12, 16):
+        p["state"] = "CLOSED"
+json.dump(s, open(sys.argv[1], "w"))
+PY
+gh issue close 4
+tools/tick --start v0.0,v0.1 > "$W/start" && has "the start names the supervisor command" "supervisor: not started" "$W/start"
+TICK_AGENT="sh $E2E/stub/coordinator" tools/tick --supervise
+has "the supervisor logs the session" "session start: pid" .git/loop.log
+has "the turn's train merges the worker's PR" "merged: #17" .git/loop.log
+has "the coordinator stopped the run" "stop: the stub turn is done" .git/loop.log
+ci success && tools/promote > /dev/null
+
+step "the close pass"
+tools/next | tee "$W/next"
+has "only the Close issue is left: the close line" "close   v0.0 #7  <- simplify code+drift+tests" "$W/next"
+printf 'Simplify: no finding.\n' > "$W/c.md" && gh issue comment 7 --body-file "$W/c.md"
+tools/status | tee "$W/status"
+has "after the close pass the whole next wave is planned" "plan   v0.1: all" "$W/status"
+
+step "held-out checks and signs"
+tests/acceptance/run
+tools/signs 2026-01-01 > "$W/signs" && has "signs read the log" "Gate runs; red; slowest in seconds" "$W/signs"
+tools/profile | grep '^workers'
+tools/status --cadence | tee "$W/cadence" && has "the cadence names the sweep" "25 merged PRs or 7 days with a merge" "$W/cadence"
+printf '\ne2e ok\n'

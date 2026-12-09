@@ -1,0 +1,87 @@
+# Tier 3: hosted CI, only for what the development host cannot do. The model: docs/7-speed.md
+# of the playbook, "Two branches". Delete a job that the project does not need, and its name
+# in "needs" of the job report. Keep release-build: its artefact is the release artefact.
+# - Push to dev: every job, no job or path selection. Never on a pull request: a merge needs
+#   the commit status "gate/full", which tools/gate writes on the development host.
+# - One run per branch in progress, one waiting; a newer push replaces the waiting one: the batch.
+# - Nightly: the same jobs on a quiet dev. By hand, on one branch: gh workflow run ci.yml --ref BRANCH
+# tools/promote moves main to a commit whose push run is green; the artefact of that run is
+# the release artefact. Each failed job opens one reporter issue "ci/JOB failed" with the suspects
+# (the commits of dev that main does not have), or adds a comment to the open one. The fix PR says
+# "Closes #N". A red dev stops no merge; main waits at the last green commit.
+# A job's timeout-minutes: about 1.5 times its slowest run seen. A step that needs the network is
+# retried once. A flaky test goes into quarantine with an issue, never into a retry loop.
+# The playbook never ran this workflow. The action tags exist (checked on 2026-12-05).
+name: ci
+
+on:
+  push:
+    branches: [dev]
+  schedule:
+    - cron: "<minute> <hour> * * *"   # UTC, for example "17 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  platforms:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [<other platforms>]   # for example macos-latest, windows-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: The full gate of the development host, with no status
+        run: |
+          git config --global user.name ci && git config --global user.email ci@example.com
+          tools/gate full --no-status
+
+  release-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the real artefact, with no cache
+        run: <build command>
+      - uses: actions/upload-artifact@v7
+        with:
+          name: <artefact name>
+          path: <artefact path>
+
+  long:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Long checks
+        run: <long checks command>
+
+  report:
+    if: failure() && github.ref == 'refs/heads/dev'
+    needs: [platforms, release-build, long]
+    runs-on: ubuntu-latest
+    steps:
+      - name: One reporter issue per failed job
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NEEDS: ${{ toJSON(needs) }}
+          BODY: "Red run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }} at ${{ github.sha }} (${{ github.event_name }}). Suspects, main..${{ github.sha }}: ${{ github.server_url }}/${{ github.repository }}/compare/main...${{ github.sha }}"
+        run: |
+          for job in $(echo "$NEEDS" | jq -r 'to_entries[] | select(.value.result == "failure") | .key'); do
+            title="ci/$job failed"
+            n=$(gh issue list --state open --search "in:title \"$title\"" --json number,title --jq "map(select(.title == \"$title\")) | .[0].number // empty")
+            if [ -n "$n" ]; then gh issue comment "$n" --body "$BODY"
+            else gh issue create --title "$title" --body "$BODY"; fi
+          done

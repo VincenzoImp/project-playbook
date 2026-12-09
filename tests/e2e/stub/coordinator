@@ -1,0 +1,13 @@
+#!/bin/sh
+# Stand-in for the coordinator session under tools/tick --supervise in tests/e2e/run: one turn of docs/LOOP.md.
+# It posts a fixed review for each PR at step review, starts stub/worker for each issue of the start line (claimed
+# first), runs tools/merge-train, and stops the run, as a real session would at the end of the named milestones.
+for n in $(tools/merge-train --steps | python3 -c 'import json, sys; print(" ".join(str(r["number"]) for r in json.load(sys.stdin) if r["step"] == "review"))'); do
+  printf 'Review: no must-fix\n\nAcceptance: every box met.\nSimpler: none.\n' > "$TMPDIR/review.md"
+  gh pr comment "$n" --body-file "$TMPDIR/review.md"
+done
+for n in $(tools/next | sed -n 's/^  start   \(.*\)  <- .*/\1/p' | grep -o '#[0-9]*' | tr -d '#'); do
+  gh issue edit "$n" --add-assignee @me && sh "$E2E/stub/worker" -w "issue-$n" "Issue $n" > /dev/null
+done
+tools/merge-train > /dev/null
+tools/tick --stop "the stub turn is done"

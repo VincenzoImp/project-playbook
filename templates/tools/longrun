@@ -126,7 +126,7 @@ def runner(jobs, gh="gh"):
         os.rmdir(lock)
 
 def self_test():
-    global ROOT, TIMEOUT
+    global ROOT, TIMEOUT, MEM_KB
     with tempfile.TemporaryDirectory() as tmp:
         ROOT = os.path.realpath(tmp)
         env = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@e", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@e"}
@@ -159,7 +159,9 @@ def self_test():
         with open(os.path.join(home(), "queue"), "w") as f:
             f.write("%s slow\n" % fmt(t0 - datetime.timedelta(hours=3)))
         assert late(jobs, t0) == ["late slow 3 h"], late(jobs, t0)
+        saved, MEM_KB = MEM_KB, 0
         assert bound()[1] == "none", "MEM_KB 0: no bound"
+        MEM_KB = saved
     print("self-test ok: ok, empty, failed, timeout, queue once, due, late")
 
 def main():
